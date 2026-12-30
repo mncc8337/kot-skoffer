@@ -19,7 +19,7 @@ kiwisolver==1.5.1
 matplotlib==3.11.2
 multidict==6.9.1
 numpy==2.5.3
-ollama==0.6.2
+openai==3.76.1
 packaging==26.3
 pillow==12.3.0
 propcache==0.5.4

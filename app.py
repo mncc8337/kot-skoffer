@@ -29,6 +29,12 @@ if not os.getenv("FILE_HOSTING_SERVICE"):
 ai_enabled = os.getenv("ENABLE_AI")
 
 if ai_enabled:
+    if not os.getenv("OPENAI_SERVER"):
+        print("OPENAI_SERVER not set!")
+        exit(1)
+    if not os.getenv("OPENAI_API_KEY"):
+        print("OPENAI_API_KEY not set!")
+        exit(1)
     if not os.getenv("LLM_MODEL"):
         print("LLM_MODEL not set!")
         exit(1)
@@ -37,9 +43,6 @@ if ai_enabled:
         exit(1)
     if not os.getenv("LLM_INSTRUCTION"):
         print("LLM_INSTRUCTION not set!")
-        exit(1)
-    if not os.getenv("LLM_LOCAL_ONLY") and not os.getenv("OLLAMA_API_KEY"):
-        print("OLLAMA_API_KEY not set!")
         exit(1)
 
 

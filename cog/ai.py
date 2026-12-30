@@ -111,21 +111,17 @@ class AiCog(GroupCog, group_name="ai"):
         }
         self.bot = bot
 
-        local = os.getenv("LLM_LOCAL_ONLY")
-
-        host = "https://ollama.com"
-        if local:
-            host = os.getenv("OLLAMA_LOCAL_SERVER")
+        host = os.getenv("OPENAI_SERVER")
+        api_key = os.getenv("OPENAI_API_KEY")
 
         self.aibot = chatbot.Chatbot(
             datapath="data/chatbot_history.json",
             basemodel=os.getenv("LLM_MODEL"),
             instruction=get_instruction(),
-            keep_media_turns=int(os.getenv("LLM_KEEP_MEDIA_TURNS")),
-            ollama_api_key=os.getenv("OLLAMA_API_KEY"),
-            ollama_server=host,
-            local=local,
-            max_history=int(os.getenv("LLM_HISTORY_WINDOW")),
+            keep_media_turns=int(os.getenv("LLM_KEEP_MEDIA_TURNS", "0")),
+            openai_api_key=api_key,
+            openai_server=host,
+            max_history=int(os.getenv("LLM_HISTORY_WINDOW", "-1")),
         )
 
     def _format_thought(
@@ -149,16 +145,31 @@ class AiCog(GroupCog, group_name="ai"):
         else:
             return f"**SILENCE, the kot is still thinking**\n{quoted}"[:2000]
 
-    async def _handle_tool_calls(self, msg_data: dict, tool_chunk: list) -> list:
+    def _parse_tool_arguments(self, raw_args):
+        if isinstance(raw_args, dict):
+            return raw_args
+        if not raw_args:
+            return {}
+        if isinstance(raw_args, str):
+            try:
+                return json.loads(raw_args)
+            except Exception:
+                return {"raw": raw_args}
+        return {"raw": str(raw_args)}
+
+    async def _handle_tool_calls(self, tool_calls: list) -> list:
         executed_tools = []
 
-        for tool in tool_chunk:
-            func_name = tool.function.name
-            func_args = tool.function.arguments
+        for tool in tool_calls:
+            function_data = tool.get("function", {}) if isinstance(tool, dict) else {}
+            func_name = function_data.get("name") or tool.get("name")
+            raw_args = function_data.get("arguments", {})
+            func_args = self._parse_tool_arguments(raw_args)
+            tool_call_id = tool.get("id")
             function_to_call = TOOLS_NAME_MAP.get(func_name)
 
             if not function_to_call:
-                executed_tools.append((func_name, "tool not found"))
+                executed_tools.append((func_name, "tool not found", tool_call_id))
                 continue
 
             print(f"kot: calling function: {func_name} with arguments: {func_args}")
@@ -168,10 +179,10 @@ class AiCog(GroupCog, group_name="ai"):
                     output = await function_to_call(**func_args)
                 else:
                     output = function_to_call(**func_args)
-                executed_tools.append((func_name, str(output)))
+                executed_tools.append((func_name, str(output), tool_call_id))
             except Exception as e:
                 print(f"kot: Error executing tool {func_name}: {e}")
-                executed_tools.append((func_name, f"Error: {str(e)}"))
+                executed_tools.append((func_name, f"Error: {str(e)}", tool_call_id))
 
         return executed_tools
 
@@ -226,7 +237,7 @@ class AiCog(GroupCog, group_name="ai"):
         thought_msg = None
         content_msgs = []
 
-        tool_call_data = {}
+        tool_calls_by_index = {}
         executed_tools = []
 
         try:
@@ -236,6 +247,7 @@ class AiCog(GroupCog, group_name="ai"):
                     if image.content_type and image.content_type.startswith("image/"):
                         file_bytes = await image.read()
                         image_bytes.append(file_bytes)
+
             if len(image_bytes) == 0:
                 image_bytes = None
 
@@ -262,20 +274,44 @@ class AiCog(GroupCog, group_name="ai"):
                 if not server_state["is_generating"]:
                     break
 
-                msg_data = chunk.get("message", {}) or {}
-                think_chunk = msg_data.get("thinking", "") or ""
-                content_chunk = msg_data.get("content", "") or ""
-                tool_chunk = msg_data.get("tool_calls", []) or []
+                chunk_data = chunk.model_dump(exclude_none=True) if hasattr(chunk, "model_dump") else chunk
+                choices = chunk_data.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0] or {}
+                delta = choice.get("delta") or choice.get("message") or {}
+
+                think_chunk = delta.get("reasoning_content") or delta.get("thinking") or ""
+                content_chunk = delta.get("content") or ""
+                tool_chunk = delta.get("tool_calls") or []
 
                 if tool_chunk:
-                    tool_call_data = msg_data
-                    executed_tools = await self._handle_tool_calls(msg_data, tool_chunk)
+                    for tc in tool_chunk:
+                        idx = tc.get("index", 0)
+                        entry = tool_calls_by_index.setdefault(
+                            idx,
+                            {
+                                "id": tc.get("id") or f"call_{idx}",
+                                "type": tc.get("type") or "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        if tc.get("type"):
+                            entry["type"] = tc["type"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] = fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
 
                 full_thought += think_chunk
                 full_content += content_chunk
                 update_buffer += len(think_chunk) + len(content_chunk)
 
-                if update_buffer > 20 or chunk.get("done", False):
+                is_done = choice.get("finish_reason") is not None
+                if update_buffer > 20 or is_done:
                     update_buffer = 0
 
                     # thinking state
@@ -323,17 +359,29 @@ class AiCog(GroupCog, group_name="ai"):
                                     message_id=content_msgs[-1].id, content=chunks[-1]
                                 )
 
+            tool_calls = [tool_calls_by_index[i] for i in tool_calls_by_index]
+            if tool_calls:
+                executed_tools = await self._handle_tool_calls(tool_calls)
+
             message_empty = not full_content.strip() and not full_thought.strip()
-            if message_empty and not tool_call_data:
+            if message_empty and not tool_calls:
                 await interaction.followup.send("*(the cat is silent meow meow)*")
 
-            if full_content.strip() or tool_call_data:
-                self.aibot.add_bot_response(full_content, interaction)
+            if full_content.strip() or tool_calls:
+                self.aibot.add_bot_response(
+                    full_content,
+                    interaction,
+                    tool_calls=tool_calls or None
+                )
 
-            if tool_call_data:
-                self.aibot.add_response(tool_call_data, interaction)
-                for t_name, t_out in executed_tools:
-                    self.aibot.add_tool_response(t_out, t_name, interaction)
+            if tool_calls:
+                for t_name, t_out, t_id in executed_tools:
+                    self.aibot.add_tool_response(
+                        t_out,
+                        t_name,
+                        interaction,
+                        tool_call_id=t_id
+                    )
 
                 # send tool result back to the bot and start new message
                 # also start a new task to allow python to clean the stack
@@ -341,11 +389,17 @@ class AiCog(GroupCog, group_name="ai"):
                     self.send_chatbot_message(interaction, "", "", think, False, True)
                 )
         except Exception as e:
-            await interaction.followup.send("got an error while crearing response.")
-            print("kot: got an exception while creating bot response:", e)
+            error_msg = f"got an error while creating response: {e}"[:1900]
+
+            try:
+                await interaction.followup.send(error_msg)
+            except Exception as send_err:
+                print("kot: failed to report bot error on discord:", send_err)
+            print("kot: got an exception while creating bot response:", e, "STATUS:", getattr(e, "status_code", None), "BODY:", getattr(e, "body", None))
         finally:
-            if not tool_call_data:
-                server_state["queue"].pop(0)
+            if not tool_calls_by_index:
+                if server_state.get("queue"):
+                    server_state["queue"].pop(0)
                 server_state["is_generating"] = False
 
                 if len(server_state["queue"]) > 0:
